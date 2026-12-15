@@ -1,0 +1,16 @@
+http://{$APP_DOMAIN} {
+	encode zstd gzip
+
+	handle_path /storage/* {
+		root * /var/www/html/storage/app/public
+		file_server
+	}
+
+	handle {
+		root * /var/www/html/public
+		php_fastcgi paspapan-php-fpm:9000 {
+			trusted_proxies private_ranges
+		}
+		file_server
+	}
+}
