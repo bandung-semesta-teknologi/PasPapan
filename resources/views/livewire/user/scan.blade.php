@@ -2510,7 +2510,7 @@
                     const activityResult = await Swal.fire({
                         title: @js(__('Activity details')),
                         input: 'textarea',
-                        inputLabel: @js(__('Describe your activities today (optional)')),
+                        inputLabel: @js(__('Describe your activities today')),
                         inputPlaceholder: @js(__('Example: Completed reports and coordinated with the team.')),
                         inputAttributes: {
                             maxlength: '5000',
@@ -2520,7 +2520,12 @@
                         confirmButtonText: @js(__('Save & Check Out')),
                         cancelButtonText: @js(__('Cancel')),
                         allowOutsideClick: false,
-                        allowEscapeKey: false
+                        allowEscapeKey: false,
+                        inputValidator: (value) => {
+                            if (!value.trim()) {
+                                return @js(__('Please describe your activities before checking out.'));
+                            }
+                        }
                     });
 
                     if (!activityResult.isConfirmed) {
@@ -2558,7 +2563,7 @@
                                 callback: async () => {
                                     const result = await window.Livewire.find(
                                         '{{ $_instance->getId() }}').call('scan',
-                                        code, null, null, photo, note, activityDetails);
+                                        code, null, null, photo, note, activityDetails, 'check_out');
                                     handleScanResult(result, scanner, startScanning);
                                 }
                             }
@@ -2567,7 +2572,7 @@
                     }
 
                     const result = await window.Livewire.find('{{ $_instance->getId() }}').call('scan',
-                        code, null, null, photo, note, activityDetails);
+                        code, null, null, photo, note, activityDetails, 'check_out');
                     handleScanResult(result, scanner, startScanning);
                     return;
                 }
@@ -2606,7 +2611,7 @@
                             callback: async () => {
                                 const result = await window.Livewire.find(
                                     '{{ $_instance->getId() }}').call('scan',
-                                    code, null, null, photo);
+                                    code, null, null, photo, null, null, 'check_in');
                                 handleScanResult(result, scanner, startScanning);
                             }
                         }
@@ -2615,7 +2620,7 @@
                 }
 
                 const result = await window.Livewire.find('{{ $_instance->getId() }}').call('scan',
-                    code, null, null, photo);
+                    code, null, null, photo, null, null, 'check_in');
                 handleScanResult(result, scanner, startScanning);
             }
 

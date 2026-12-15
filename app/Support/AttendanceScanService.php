@@ -16,6 +16,7 @@ use Ballen\Distical\Calculator as DistanceCalculator;
 use Ballen\Distical\Entities\LatLong;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
 
 class AttendanceScanService
@@ -94,94 +95,127 @@ class AttendanceScanService
         ?float $gpsVariance,
         array $riskContext = [],
         ?string $activityDetails = null,
+        string $action = 'check_in',
     ): array {
-        $validation = $this->validateScan($user, $shiftId, $coords, $barcodePayload);
+        if (! in_array($action, ['check_in', 'check_out'], true)) {
+            return ['ok' => false, 'message' => __('Invalid attendance action.')];
+        }
 
-        if ($validation !== true) {
+        return DB::transaction(function () use (
+            $user,
+            $shiftId,
+            $coords,
+            $barcodePayload,
+            $photo,
+            $note,
+            $gracePeriod,
+            $gpsAccuracy,
+            $gpsVariance,
+            $riskContext,
+            $activityDetails,
+            $action,
+        ): array {
+            User::query()->whereKey($user->getKey())->lockForUpdate()->firstOrFail();
+
+            $validation = $this->validateScan($user, $shiftId, $coords, $barcodePayload);
+
+            if ($validation !== true) {
+                return [
+                    'ok' => false,
+                    'message' => $validation,
+                ];
+            }
+
+            $activityValidation = Validator::make(
+                ['activity_details' => trim($activityDetails ?? '')],
+                ['activity_details' => [$action === 'check_out' ? 'required' : 'nullable', 'string', 'max:5000']],
+                ['activity_details.required' => __('Please describe your activities before checking out.')],
+            );
+
+            if ($activityValidation->fails()) {
+                return ['ok' => false, 'message' => $activityValidation->errors()->first('activity_details')];
+            }
+
+            if ((int) Setting::getValue('feature.require_photo', 1) === 1 && empty($photo)) {
+                return [
+                    'ok' => false,
+                    'message' => 'Photo required',
+                ];
+            }
+
+            $scanContext = $this->dynamicBarcodeTokenService->resolveScannedBarcodeWithSource($barcodePayload);
+            $barcode = $scanContext['barcode'];
+            $scanSource = $scanContext['source'] ?? 'static';
+            $attendanceForDay = $this->attendanceForDay($user);
+            $hasCheckedIn = $attendanceForDay?->time_in !== null;
+
+            if ($action === 'check_in' && $hasCheckedIn) {
+                return ['ok' => false, 'message' => __('You have already checked in today.')];
+            }
+
+            if ($action === 'check_out' && ! $hasCheckedIn) {
+                return ['ok' => false, 'message' => __('Please check in before checking out.')];
+            }
+
+            $distance = $this->calculateDistance(
+                new LatLong((float) $coords[0], (float) $coords[1]),
+                new LatLong((float) $barcode->latLng['lat'], (float) $barcode->latLng['lng'])
+            );
+
+            if ($action === 'check_in') {
+                $attendance = $this->createAttendance(
+                    user: $user,
+                    barcode: $barcode,
+                    shiftId: (int) $shiftId,
+                    coords: $coords,
+                    photo: $photo,
+                    gracePeriod: $gracePeriod,
+                    gpsAccuracy: $gpsAccuracy,
+                    gpsVariance: $gpsVariance,
+                    distance: $distance,
+                    scanSource: $scanSource,
+                    riskContext: $riskContext,
+                );
+                $message = __('Attendance In Successful');
+                ActivityLog::record(
+                    $scanSource === 'dynamic' ? 'Dynamic Check In' : 'Check In',
+                    'User checked in via '.($scanSource === 'dynamic' ? 'dynamic barcode' : 'barcode').': '.$barcode->name
+                );
+            } else {
+                $attendance = $this->checkoutAttendance(
+                    attendance: $attendanceForDay,
+                    barcode: $barcode,
+                    coords: $coords,
+                    photo: $photo,
+                    note: $note,
+                    activityDetails: $activityDetails,
+                    gpsAccuracy: $gpsAccuracy,
+                    gpsVariance: $gpsVariance,
+                    distance: $distance,
+                    scanSource: $scanSource,
+                    riskContext: $riskContext,
+                );
+                $message = __('Attendance Out Successful');
+                ActivityLog::record(
+                    $scanSource === 'dynamic' ? 'Dynamic Check Out' : 'Check Out',
+                    'User checked out via '.($scanSource === 'dynamic' ? 'dynamic barcode' : 'barcode').': '.$barcode->name
+                );
+            }
+
+            if ($scanSource === 'dynamic') {
+                $this->dynamicBarcodeTokenService->consumeScannedToken($barcode, $barcodePayload);
+            }
+
+            $attendance = $attendance->fresh(['shift']);
+            Attendance::clearUserAttendanceCache($user, Carbon::parse($attendance->date));
+
             return [
-                'ok' => false,
-                'message' => $validation,
+                'ok' => true,
+                'attendance' => $attendance,
+                'message' => $message,
+                'scan_source' => $scanSource,
             ];
-        }
-
-        $activityValidation = Validator::make(
-            ['activity_details' => $activityDetails],
-            ['activity_details' => ['nullable', 'string', 'max:5000']],
-        );
-
-        if ($activityValidation->fails()) {
-            return ['ok' => false, 'message' => $activityValidation->errors()->first('activity_details')];
-        }
-
-        if ((int) Setting::getValue('feature.require_photo', 1) === 1 && empty($photo)) {
-            return [
-                'ok' => false,
-                'message' => 'Photo required',
-            ];
-        }
-
-        $scanContext = $this->dynamicBarcodeTokenService->resolveScannedBarcodeWithSource($barcodePayload);
-        $barcode = $scanContext['barcode'];
-        $scanSource = $scanContext['source'] ?? 'static';
-        $attendanceForDay = $this->attendanceForDay($user);
-        $distance = $this->calculateDistance(
-            new LatLong((float) $coords[0], (float) $coords[1]),
-            new LatLong((float) $barcode->latLng['lat'], (float) $barcode->latLng['lng'])
-        );
-
-        if (! $attendanceForDay || $attendanceForDay->time_in === null) {
-            $attendance = $this->createAttendance(
-                user: $user,
-                barcode: $barcode,
-                shiftId: (int) $shiftId,
-                coords: $coords,
-                photo: $photo,
-                gracePeriod: $gracePeriod,
-                gpsAccuracy: $gpsAccuracy,
-                gpsVariance: $gpsVariance,
-                distance: $distance,
-                scanSource: $scanSource,
-                riskContext: $riskContext,
-            );
-            $message = __('Attendance In Successful');
-            ActivityLog::record(
-                $scanSource === 'dynamic' ? 'Dynamic Check In' : 'Check In',
-                'User checked in via '.($scanSource === 'dynamic' ? 'dynamic barcode' : 'barcode').': '.$barcode->name
-            );
-        } else {
-            $attendance = $this->checkoutAttendance(
-                attendance: $attendanceForDay,
-                barcode: $barcode,
-                coords: $coords,
-                photo: $photo,
-                note: $note,
-                activityDetails: $activityDetails,
-                gpsAccuracy: $gpsAccuracy,
-                gpsVariance: $gpsVariance,
-                distance: $distance,
-                scanSource: $scanSource,
-                riskContext: $riskContext,
-            );
-            $message = __('Attendance Out Successful');
-            ActivityLog::record(
-                $scanSource === 'dynamic' ? 'Dynamic Check Out' : 'Check Out',
-                'User checked out via '.($scanSource === 'dynamic' ? 'dynamic barcode' : 'barcode').': '.$barcode->name
-            );
-        }
-
-        if ($scanSource === 'dynamic') {
-            $this->dynamicBarcodeTokenService->consumeScannedToken($barcode, $barcodePayload);
-        }
-
-        $attendance = $attendance->fresh(['shift']);
-        Attendance::clearUserAttendanceCache($user, Carbon::parse($attendance->date));
-
-        return [
-            'ok' => true,
-            'attendance' => $attendance,
-            'message' => $message,
-            'scan_source' => $scanSource,
-        ];
+        });
     }
 
     /**

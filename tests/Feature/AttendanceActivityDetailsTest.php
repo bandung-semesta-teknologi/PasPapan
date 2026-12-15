@@ -34,9 +34,25 @@ beforeEach(function () {
     ]);
 });
 
+test('repeated web check in leaves checkout empty', function () {
+    $this->attendance->delete();
+
+    $firstScan = Livewire::actingAs($this->employee)->test(ScanComponent::class)->set('shift_id', $this->shift->id);
+    $repeatedScan = Livewire::actingAs($this->employee)->test(ScanComponent::class)->set('shift_id', $this->shift->id);
+
+    $firstScan->call('scan', $this->checkpoint->value, -6.2, 106.8, null, null, null, 'check_in')
+        ->assertReturned(true);
+    $repeatedScan->call('scan', $this->checkpoint->value, -6.2, 106.8, null, null, null, 'check_in')
+        ->assertReturned(__('You have already checked in today.'));
+
+    $attendance = Attendance::query()->where('user_id', $this->employee->id)->sole();
+    expect($attendance->time_in)->not->toBeNull()
+        ->and($attendance->time_out)->toBeNull();
+});
+
 test('web clock out stores activity separately from early leave reason', function () {
     Livewire::actingAs($this->employee)->test(ScanComponent::class)
-        ->call('scan', $this->checkpoint->value, -6.2, 106.8, null, 'Keperluan keluarga', "  Menyelesaikan laporan.\nKoordinasi tim.  ")
+        ->call('scan', $this->checkpoint->value, -6.2, 106.8, null, 'Keperluan keluarga', "  Menyelesaikan laporan.\nKoordinasi tim.  ", 'check_out')
         ->assertReturned(true);
 
     expect($this->attendance->fresh())
@@ -45,20 +61,17 @@ test('web clock out stores activity separately from early leave reason', functio
         ->activity_details->toBe("Menyelesaikan laporan.\nKoordinasi tim.");
 });
 
-test('web clock out allows empty activity details', function () {
+test('web clock out requires activity details', function (?string $activity) {
     Livewire::actingAs($this->employee)->test(ScanComponent::class)
-        ->call('scan', $this->checkpoint->value, -6.2, 106.8)
-        ->assertReturned(true);
+        ->call('scan', $this->checkpoint->value, -6.2, 106.8, null, null, $activity, 'check_out')
+        ->assertReturned(__('Please describe your activities before checking out.'));
 
-    expect($this->attendance->fresh())
-        ->time_out->not->toBeNull()
-        ->note->toBe('Catatan sebelumnya')
-        ->activity_details->toBeNull();
-});
+    expect($this->attendance->fresh())->time_out->toBeNull()->activity_details->toBeNull();
+})->with([null, '', '   ']);
 
 test('web clock out rejects activity longer than limit without recording checkout', function () {
     Livewire::actingAs($this->employee)->test(ScanComponent::class)
-        ->call('scan', $this->checkpoint->value, -6.2, 106.8, null, null, str_repeat('a', 5001));
+        ->call('scan', $this->checkpoint->value, -6.2, 106.8, null, null, str_repeat('a', 5001), 'check_out');
 
     expect($this->attendance->fresh())->time_out->toBeNull()->activity_details->toBeNull();
 });
